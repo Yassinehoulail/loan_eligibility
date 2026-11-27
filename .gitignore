@@ -1,0 +1,6 @@
+__pycache__/
+.pytest_cache/
+*.py[cod]
+data/*.db
+data/tmp_documents/
+.venv/

@@ -1,0 +1,1717 @@
+CLEARPATH LOANS - PROJECT CONTENT EXPORT
+Generated from the workspace source files.
+Readable source files are included below; binary/runtime files are listed at the end.
+
+========================================================================================
+FILE: .gitignore
+========================================================================================
+__pycache__/
+.pytest_cache/
+*.py[cod]
+data/*.db
+data/tmp_documents/
+.venv/
+
+
+========================================================================================
+FILE: app.py
+========================================================================================
+"""Loan application learning project: account creation and authentication."""
+
+from __future__ import annotations
+
+import os
+import secrets
+import sqlite3
+import math
+import shutil
+from datetime import datetime, timezone
+from functools import wraps
+from pathlib import Path
+
+from flask import (
+    Flask,
+    flash,
+    g,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from eligibility import evaluate_eligibility, required_document_specs, normalize_employment
+from rag import generate_rag_response
+
+
+BASE_DIR = Path(__file__).resolve().parent
+DATABASE_PATH = Path(os.environ.get("LOAN_DATABASE", BASE_DIR / "data" / "loan.db"))
+TEMP_DOCUMENTS_PATH = BASE_DIR / "data" / "tmp_documents"
+ALLOWED_DOCUMENT_TYPES = {"pdf", "png", "jpg", "jpeg"}
+MAX_DOCUMENT_SIZE = 10 * 1024 * 1024
+
+
+def create_app(test_config: dict | None = None) -> Flask:
+    app = Flask(__name__)
+    app.config.from_mapping(
+        SECRET_KEY=os.environ.get("LOAN_SECRET_KEY", "dev-only-change-me"),
+        DATABASE=str(DATABASE_PATH),
+        TEMP_DOCUMENTS_PATH=str(TEMP_DOCUMENTS_PATH),
+        MAX_DOCUMENT_SIZE=MAX_DOCUMENT_SIZE,
+        MAX_CONTENT_LENGTH=32 * 1024 * 1024,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=False,  # Set to True when deployed behind HTTPS.
+    )
+    if test_config:
+        app.config.update(test_config)
+
+    init_database(app)
+
+    @app.context_processor
+    def inject_csrf_token():
+        return {"csrf_token": csrf_token}
+
+    @app.after_request
+    def add_security_headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
+
+    @app.before_request
+    def load_logged_in_user() -> None:
+        user_id = session.get("user_id")
+        if user_id is None:
+            g.user = None
+        else:
+            g.user = get_db().execute(
+                "SELECT id, name, email, created_at FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if g.user is None:
+                session.clear()
+
+    app.teardown_appcontext(close_db)
+
+    @app.route("/")
+    def index():
+        if g.user:
+            return redirect(url_for("dashboard"))
+        return render_template("index.html")
+
+    @app.route("/signup", methods=("GET", "POST"))
+    def signup():
+        if g.user:
+            return redirect(url_for("dashboard"))
+
+        if request.method == "POST":
+            if not valid_csrf(request.form.get("csrf_token")):
+                flash("Your form expired. Please try again.", "error")
+                return render_template("signup.html"), 400
+
+            name = request.form.get("name", "").strip()
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            confirm_password = request.form.get("confirm_password", "")
+
+            error = validate_signup(name, email, password, confirm_password)
+            if error:
+                flash(error, "error")
+                return render_template("signup.html", name=name, email=email)
+
+            db = get_db()
+            try:
+                db.execute(
+                    """
+                    INSERT INTO users (name, email, password_hash, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        name,
+                        email,
+                        generate_password_hash(password),
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
+                db.commit()
+            except sqlite3.IntegrityError:
+                flash("An account with that email already exists. Try logging in.", "error")
+                return render_template("signup.html", name=name, email=email)
+
+            flash("Account created. You can now log in.", "success")
+            return redirect(url_for("login"))
+
+        return render_template("signup.html")
+
+    @app.route("/login", methods=("GET", "POST"))
+    def login():
+        if g.user:
+            return redirect(url_for("dashboard"))
+
+        if request.method == "POST":
+            if not valid_csrf(request.form.get("csrf_token")):
+                flash("Your form expired. Please try again.", "error")
+                return render_template("login.html"), 400
+
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            user = get_db().execute(
+                "SELECT * FROM users WHERE email = ?", (email,)
+            ).fetchone()
+
+            if user is None or not check_password_hash(user["password_hash"], password):
+                flash("That email and password combination was not recognised.", "error")
+                return render_template("login.html", email=email)
+
+            session.clear()
+            session["user_id"] = user["id"]
+            session["csrf_token"] = secrets.token_urlsafe(32)
+            return redirect(url_for("dashboard"))
+
+        return render_template("login.html")
+
+    @app.post("/logout")
+    def logout():
+        if not valid_csrf(request.form.get("csrf_token")):
+            flash("Your form expired. Please try again.", "error")
+            return redirect(url_for("dashboard"))
+        clear_temporary_documents()
+        session.clear()
+        flash("You have been logged out securely.", "success")
+        return redirect(url_for("index"))
+
+    @app.route("/dashboard")
+    @login_required
+    def dashboard():
+        return render_template("dashboard.html")
+
+    @app.route("/application", methods=("GET", "POST"))
+    @login_required
+    def loan_application():
+        application = session.get("loan_application", {})
+
+        if request.method == "POST":
+            if not valid_csrf(request.form.get("csrf_token")):
+                flash("Your form expired. Please try again.", "error")
+                return render_template("application.html", application=request.form), 400
+
+            application, error = validate_loan_application(request.form)
+            if error:
+                flash(error, "error")
+                return render_template("application.html", application=request.form)
+
+            # Temporary session storage for this learning step. Permanent database
+            # storage will be added after the application flow is complete.
+            session["loan_application"] = application
+            flash("Application information saved.", "success")
+            return redirect(url_for("loan_application"))
+
+        return render_template("application.html", application=application)
+
+    @app.route("/documents", methods=("GET", "POST"))
+    @login_required
+    def documents():
+        if "loan_application" not in session:
+            flash("Complete your loan application before uploading documents.", "error")
+            return redirect(url_for("loan_application"))
+
+        if request.method == "POST":
+            if not valid_csrf(request.form.get("csrf_token")):
+                flash("Your form expired. Please try again.", "error")
+                return render_template(
+                    "documents.html",
+                    documents=session.get("documents", {}),
+                    document_specs=required_document_specs(session["loan_application"]),
+                ), 400
+
+            document_specs = required_document_specs(session["loan_application"])
+            uploaded_files = {
+                spec["id"]: request.files.get(f"document_{spec['id']}")
+                for spec in document_specs
+            }
+            missing = [name for name, file in uploaded_files.items() if not file or not file.filename]
+            if missing:
+                labels = {spec["id"]: spec["label"] for spec in document_specs}
+                missing_labels = ", ".join(labels[name] for name in missing)
+                flash(f"Please upload the required documents: {missing_labels}.", "error")
+                return render_template(
+                    "documents.html",
+                    documents=session.get("documents", {}),
+                    document_specs=document_specs,
+                )
+
+            invalid_type = next(
+                (
+                    (name, Path(file.filename).suffix.lower().lstrip("."))
+                    for name, file in uploaded_files.items()
+                    if Path(file.filename).suffix.lower().lstrip(".") not in ALLOWED_DOCUMENT_TYPES
+                ),
+                None,
+            )
+            if invalid_type:
+                flash(
+                    f"The {invalid_type[0].replace('_', ' ')} must be a PDF, PNG, JPG, or JPEG file.",
+                    "error",
+                )
+                return render_template(
+                    "documents.html",
+                    documents=session.get("documents", {}),
+                    document_specs=document_specs,
+                )
+
+            document_key = session.get("document_key") or secrets.token_urlsafe(24)
+            target_directory = Path(app.config["TEMP_DOCUMENTS_PATH"]) / document_key
+            target_directory.parent.mkdir(parents=True, exist_ok=True)
+            if target_directory.exists():
+                shutil.rmtree(target_directory)
+            target_directory.mkdir()
+
+            saved_documents = {}
+            try:
+                for name, file in uploaded_files.items():
+                    content = file.read()
+                    if len(content) > app.config["MAX_DOCUMENT_SIZE"]:
+                        raise DocumentUploadError(
+                            f"Each document must be 10 MB or smaller. '{file.filename}' is too large."
+                        )
+
+                    extension = Path(file.filename).suffix.lower()
+                    stored_name = f"{name}{extension}"
+                    (target_directory / stored_name).write_bytes(content)
+                    saved_documents[name] = {
+                        "filename": file.filename,
+                        "file_type": file.mimetype or "application/octet-stream",
+                        "size": len(content),
+                        "stored_name": stored_name,
+                    }
+            except DocumentUploadError as error:
+                shutil.rmtree(target_directory)
+                flash(str(error), "error")
+                return render_template(
+                    "documents.html",
+                    documents=session.get("documents", {}),
+                    document_specs=document_specs,
+                )
+
+            session["document_key"] = document_key
+            session["documents"] = saved_documents
+            flash("Documents saved for this session.", "success")
+            return redirect(url_for("documents"))
+
+        return render_template(
+            "documents.html",
+            documents=session.get("documents", {}),
+            document_specs=required_document_specs(session["loan_application"]),
+        )
+
+    @app.route("/eligibility", methods=("GET", "POST"))
+    @login_required
+    def eligibility():
+        if "loan_application" not in session:
+            flash("Complete your loan application before checking eligibility.", "error")
+            return redirect(url_for("loan_application"))
+        if "documents" not in session:
+            flash("Upload the required documents before checking eligibility.", "error")
+            return redirect(url_for("documents"))
+
+        if request.method == "POST":
+            if not valid_csrf(request.form.get("csrf_token")):
+                flash("Your form expired. Please try again.", "error")
+                return render_template("eligibility.html", result=session.get("eligibility_result")), 400
+
+            result = evaluate_eligibility(session["loan_application"], session["documents"])
+            response = generate_rag_response(result)
+            session["eligibility_result"] = result
+            session["eligibility_response"] = response
+
+        return render_template(
+            "eligibility.html",
+            result=session.get("eligibility_result"),
+            generated_response=session.get("eligibility_response"),
+        )
+
+    return app
+
+
+def validate_signup(name: str, email: str, password: str, confirm_password: str) -> str | None:
+    if not name:
+        return "Please enter your name."
+    if len(name) > 100:
+        return "Your name must be 100 characters or fewer."
+    if not email or "@" not in email or len(email) > 254:
+        return "Please enter a valid email address."
+    if len(password) < 8:
+        return "Your password must be at least 8 characters long."
+    if password != confirm_password:
+        return "The passwords do not match."
+    return None
+
+
+def validate_loan_application(form) -> tuple[dict | None, str | None]:
+    """Validate form input without making an eligibility decision."""
+    employment_options = {
+        "Employed",
+        "Self-employed",
+        "Unemployed",
+        "Student",
+        "Retired",
+    }
+
+    try:
+        age = int(form.get("age", ""))
+        monthly_income = float(form.get("monthly_income", ""))
+        monthly_expenses = float(form.get("monthly_expenses", ""))
+        existing_loan_payments = float(form.get("existing_loan_payments", ""))
+        requested_amount = float(form.get("requested_amount", ""))
+        repayment_months = int(form.get("repayment_months", ""))
+    except (TypeError, ValueError):
+        return None, "Please complete each field with a valid number."
+
+    numeric_values = (
+        monthly_income,
+        monthly_expenses,
+        existing_loan_payments,
+        requested_amount,
+    )
+    if not all(math.isfinite(value) for value in numeric_values):
+        return None, "Please enter finite numeric values."
+    if age < 18:
+        return None, "The applicant must be at least 18 years old."
+    if age > 120:
+        return None, "Please enter an age between 18 and 120."
+    if form.get("employment") not in employment_options:
+        return None, "Please choose an employment status."
+    if monthly_income <= 0:
+        return None, "Enter a monthly income greater than zero."
+    if min(monthly_expenses, existing_loan_payments, requested_amount) < 0:
+        return None, "Amounts cannot be negative."
+    if requested_amount <= 0:
+        return None, "Enter a loan amount greater than zero."
+    if repayment_months <= 0:
+        return None, "Enter a repayment period greater than zero."
+
+    return {
+        "age": age,
+        "employment": normalize_employment(form.get("employment")),
+        "monthly_income": monthly_income,
+        "monthly_expenses": monthly_expenses,
+        "existing_loan_payments": existing_loan_payments,
+        "requested_amount": requested_amount,
+        "repayment_months": repayment_months,
+    }, None
+
+
+class DocumentUploadError(Exception):
+    """A user-facing validation error for a temporary document upload."""
+
+
+def clear_temporary_documents() -> None:
+    document_key = session.get("document_key")
+    if not document_key:
+        return
+    temp_root = Path(current_app().config["TEMP_DOCUMENTS_PATH"])
+    target_directory = temp_root / document_key
+    if target_directory.parent == temp_root and target_directory.exists():
+        shutil.rmtree(target_directory)
+
+
+def init_database(app: Flask) -> None:
+    database = Path(app.config["DATABASE"])
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(database) as db:
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def get_db() -> sqlite3.Connection:
+    if "db" not in g:
+        g.db = sqlite3.connect(current_app().config["DATABASE"])
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+
+def close_db(_error: BaseException | None = None) -> None:
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+def current_app() -> Flask:
+    # Keeping this tiny wrapper makes the helper functions easy to test.
+    from flask import current_app as flask_current_app
+
+    return flask_current_app
+
+
+def csrf_token() -> str:
+    token = session.get("csrf_token")
+    if token is None:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+def valid_csrf(token: str | None) -> bool:
+    return bool(token) and secrets.compare_digest(token, session.get("csrf_token", ""))
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped_view(**kwargs):
+        if g.user is None:
+            flash("Please log in to continue.", "error")
+            return redirect(url_for("login", next=request.path))
+        return view(**kwargs)
+
+    return wrapped_view
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    app.run(debug=True)
+
+
+========================================================================================
+FILE: eligibility.py
+========================================================================================
+"""Simple, explicit project-policy eligibility rules.
+
+These criteria are chosen for this learning project. They are not a real
+bank's official lending policy or a real loan offer.
+"""
+
+from __future__ import annotations
+
+import math
+
+
+BANK_NAME = "Project policy"
+PRODUCT_NAME = "Personal loan"
+POLICY_NAME = "Simple project policy"
+POLICY_VERSION = "project-policy-1.0"
+ANNUAL_RATE = 0.12
+MIN_AGE = 18
+MIN_AMOUNT = 2000.0
+MAX_AMOUNT = 100000.0
+MIN_MONTHS = 6
+MAX_MONTHS = 60
+MAX_DEBT_RATIO = 0.40
+
+REQUIRED_DOCUMENTS = (
+    {"id": "identity", "label": "Identity document", "description": "CIN / national identity card"},
+    {"id": "income_proof", "label": "Proof of income", "description": "Payslip, salary certificate, pension notice, or other income proof"},
+    {"id": "bank_statement", "label": "Bank statement", "description": "One PDF containing recent account activity"},
+)
+
+
+def normalize_employment(value: str) -> str:
+    return value
+
+
+def required_document_specs(application: dict) -> list[dict]:
+    return list(REQUIRED_DOCUMENTS)
+
+
+def evaluate_eligibility(
+    application: dict,
+    documents: dict,
+    annual_rate: float = ANNUAL_RATE,
+) -> dict:
+    """Return a structured result; RAG may explain it but may not change it."""
+    required_ids = {spec["id"] for spec in REQUIRED_DOCUMENTS}
+    missing_documents = required_ids - set(documents.keys())
+    if missing_documents:
+        labels = {spec["id"]: spec["label"] for spec in REQUIRED_DOCUMENTS}
+        return _result(
+            "Manual review required",
+            [f"Missing required document: {labels[doc_id]}" for doc_id in sorted(missing_documents)],
+            {"required_document_ids": sorted(required_ids)},
+        )
+
+    parsed, error = _parse_application(application)
+    if error:
+        return _result("Manual review required", [error], {"required_document_ids": sorted(required_ids)})
+
+    age, income, expenses, existing_payments, amount, months = parsed
+
+    if age < MIN_AGE:
+        return _result(
+            "Refused under project policy",
+            [f"The applicant must be at least {MIN_AGE} years old."],
+            {"required_document_ids": sorted(required_ids)},
+        )
+    if not MIN_AMOUNT <= amount <= MAX_AMOUNT:
+        return _result(
+            "Refused under project policy",
+            [f"The requested amount must be between {MIN_AMOUNT:.0f} and {MAX_AMOUNT:.0f} MAD."],
+            {"required_document_ids": sorted(required_ids)},
+        )
+    if not MIN_MONTHS <= months <= MAX_MONTHS:
+        return _result(
+            "Refused under project policy",
+            [f"The repayment period must be between {MIN_MONTHS} and {MAX_MONTHS} months."],
+            {"required_document_ids": sorted(required_ids)},
+        )
+
+    monthly_rate = annual_rate / 12
+    if monthly_rate == 0:
+        estimated_payment = amount / months
+    else:
+        estimated_payment = amount * monthly_rate / (1 - (1 + monthly_rate) ** -months)
+
+    debt_ratio = (existing_payments + estimated_payment) / income
+    remaining_income = income - expenses - existing_payments - estimated_payment
+    reasons = [
+        f"Estimated monthly payment: {estimated_payment:.2f} MAD at a {annual_rate:.1%} annual rate.",
+        f"Existing payments plus the estimated payment are {debt_ratio:.1%} of monthly income.",
+        f"Estimated income remaining after expenses and payments: {remaining_income:.2f} MAD.",
+    ]
+
+    if debt_ratio > MAX_DEBT_RATIO:
+        reasons.append("The payment ratio is above the project's 40% maximum.")
+        return _result("Refused under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids))
+    if remaining_income < 0:
+        reasons.append("Income does not cover expenses and loan payments.")
+        return _result("Refused under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids))
+
+    reasons.append("The application meets all project-policy rules.")
+    return _result("Approved under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids))
+
+
+def _parse_application(application: dict) -> tuple[tuple | None, str | None]:
+    required_fields = (
+        "age",
+        "monthly_income",
+        "monthly_expenses",
+        "existing_loan_payments",
+        "requested_amount",
+        "repayment_months",
+    )
+    if any(field not in application for field in required_fields):
+        return None, "Some application information is missing."
+
+    try:
+        age = int(application["age"])
+        income = float(application["monthly_income"])
+        expenses = float(application["monthly_expenses"])
+        existing_payments = float(application["existing_loan_payments"])
+        amount = float(application["requested_amount"])
+        months = int(application["repayment_months"])
+    except (TypeError, ValueError):
+        return None, "Some application information is invalid."
+
+    numbers = (income, expenses, existing_payments, amount)
+    if not all(math.isfinite(value) for value in numbers):
+        return None, "Some application information is invalid."
+    if income <= 0 or expenses < 0 or existing_payments < 0:
+        return None, "Income and expense values must be valid non-negative amounts, with income greater than zero."
+    return (age, income, expenses, existing_payments, amount, months), None
+
+
+def _calculation_details(payment: float, debt_ratio: float, remaining_income: float, required_ids: set[str]) -> dict:
+    return {
+        "estimated_payment": payment,
+        "debt_ratio": debt_ratio,
+        "remaining_income": remaining_income,
+        "required_document_ids": sorted(required_ids),
+    }
+
+
+def _result(status: str, reasons: list[str], details: dict) -> dict:
+    return {
+        "decision": "approved" if status.startswith("Approved") else "refused" if status.startswith("Refused") else "manual_review_required",
+        "status": status,
+        "reasons": reasons,
+        "bank": BANK_NAME,
+        "product": PRODUCT_NAME,
+        "policy_name": POLICY_NAME,
+        "policy_version": POLICY_VERSION,
+        **details,
+    }
+
+
+========================================================================================
+FILE: policy_docs/project_policy.md
+========================================================================================
+# Simple project policy
+
+This is the approved policy text for the learning project. It is not a real bank's official policy or a real loan offer.
+
+## Completeness
+
+- Missing or invalid application information requires **Manual review**.
+- Missing one or more of the three required documents requires **Manual review**.
+- Required documents: identity document, proof of income, and bank statement.
+
+## Eligibility rules
+
+- Applicant must be at least 18 years old.
+- Requested amount must be between 2,000 and 100,000 MAD.
+- Repayment period must be between 6 and 60 months.
+- Estimate the monthly payment using a configurable 12% annual interest rate.
+- Existing monthly payments plus the estimated new payment must be no more than 40% of monthly income.
+- Monthly income must still cover monthly expenses, existing payments, and the estimated new payment.
+
+## Outcomes
+
+- If all rules pass: **Approved under project policy**.
+- If an eligibility rule fails: **Refused under project policy**.
+- If application information or required documents are missing or invalid: **Manual review required**.
+
+Python calculates the structured outcome. RAG may explain that outcome using this policy text, but it must not change the outcome or invent additional rules.
+
+
+========================================================================================
+FILE: rag.py
+========================================================================================
+"""Small local retrieval-and-generation layer for policy-grounded responses.
+
+The retrieval step reads only configured local policy notes. The current generator
+is deterministic so the app cannot silently invent a bank decision. An LLM can
+be connected later behind the same function, with the structured decision and
+retrieved passages kept read-only.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+
+POLICY_DIRECTORY = Path(__file__).resolve().parent / "policy_docs"
+
+
+SOURCE_LABELS = {
+    "project_policy.md": "Simple project policy",
+}
+
+
+def retrieve_policy_passages(query: str, top_k: int = 4) -> list[dict]:
+    terms = {term.lower() for term in re.findall(r"[a-zA-ZÀ-ÿ0-9]+", query) if len(term) > 2}
+    best_by_source = {}
+    for path in sorted(POLICY_DIRECTORY.glob("*.md")):
+        content = path.read_text(encoding="utf-8")
+        for section in re.split(r"\n(?=##? )", content):
+            normalized = section.lower()
+            score = sum(normalized.count(term) for term in terms)
+            if score:
+                candidate = {
+                    "source": path.name,
+                    "label": SOURCE_LABELS.get(path.name, path.stem.replace("_", " ").title()),
+                    "text": section.strip(),
+                    "score": score,
+                }
+                current = best_by_source.get(path.name)
+                if current is None or candidate["score"] > current["score"]:
+                    best_by_source[path.name] = candidate
+
+    passages = list(best_by_source.values())
+    passages.sort(key=lambda item: (-item["score"], item["source"]))
+    return passages[:top_k]
+
+
+def generate_rag_response(structured_result: dict) -> dict:
+    """Generate a policy-grounded applicant response from a structured result."""
+    query = " ".join(
+        [
+            structured_result.get("bank", ""),
+            structured_result.get("product", ""),
+            *structured_result.get("reasons", []),
+        ]
+    )
+    passages = retrieve_policy_passages(query)
+    status = structured_result.get("status", "Manual review required")
+    reasons = structured_result.get("reasons", [])
+
+    if status == "Manual review required":
+        opening = (
+            "Your application cannot receive a final approval or refusal from this system yet. "
+            "It requires manual review by the bank's authorized credit process."
+        )
+    else:
+        opening = f"Application status: {status}."
+
+    reason_text = " ".join(reasons)
+    # Keep the applicant-facing response concise; retrieved passages stay internal.
+    source_labels = [passage["label"] for passage in passages]
+    if not source_labels:
+        source_labels = ["configured bank policy notes"]
+    source_text = ", ".join(source_labels) if source_labels else "the configured policy notes"
+    response_text = f"{opening} {reason_text} The explanation is grounded in {source_text}."
+
+    return {
+        "text": response_text,
+        "sources": source_labels,
+        "mode": "local-policy-grounded",
+    }
+
+
+========================================================================================
+FILE: README.md
+========================================================================================
+# ClearPath Loans
+
+A learning project for a transparent loan application flow. The first milestones implement account creation, login, logout, a protected dashboard, and a temporary loan application form.
+
+## Run locally
+
+```powershell
+python -m pip install -r requirements.txt
+$env:LOAN_SECRET_KEY = "replace-this-with-a-random-development-secret"
+python app.py
+```
+
+Open <http://127.0.0.1:5000>.
+
+The SQLite database is created at `data/loan.db` on first run. Passwords are stored using Werkzeug's password hashing helpers, never as plain text. All data is fictional while developing.
+
+## Step 1 acceptance flow
+
+1. Open **Create account** and submit a name, email, and password of at least eight characters.
+2. Log in with the new account.
+3. Confirm that `/dashboard` shows the signed-in user's name and email.
+4. Use **Log out**, then confirm `/dashboard` redirects to login.
+
+## Step 2 acceptance flow
+
+1. While logged in, open **Start your application** on the dashboard or visit `/application`.
+2. Enter age, employment, income, expenses, existing payments, requested amount, and repayment period.
+3. Confirm invalid ages, zero income, and zero requested amounts are rejected.
+4. Submit valid values and confirm the page shows **Application information saved**.
+5. Refresh or return to the dashboard; the form remains populated from the current session.
+
+The application is stored temporarily in Flask's signed session cookie. It is not written to the database and does not make an eligibility decision. Supporting documents, Python eligibility rules, result explanations, and permanent application history are the next milestones.
+
+## Step 3 acceptance flow
+
+1. Complete and save the loan application first.
+2. Open the document upload step and provide a fictional identity document, proof of income, and bank statement.
+3. Confirm all three categories are required and only PDF, PNG, JPG, and JPEG extensions are accepted.
+4. Confirm each file is limited to 10 MB and successful uploads show their filenames.
+
+Flask's default session is a signed browser cookie, so 10 MB file contents are kept in an ignored temporary per-session folder while the session stores only upload metadata. This is prototype storage, not permanent or production document storage.
+
+## Step 4 acceptance flow
+
+1. Complete the loan application using a simple employment category.
+2. Upload exactly three files: identity document, proof of income, and bank statement.
+3. Open **Check policy gates** and review the retrieved policy-grounded response.
+
+This version uses the Simple project policy: 18+ applicants, 2,000–100,000 MAD, 6–60 months, a configurable 12% annual rate, a 40% payment ratio, and income remaining after expenses and payments. Python calculates Approved, Refused, or Manual review; RAG explains that structured result from the policy text without changing it.
+
+
+========================================================================================
+FILE: requirements.txt
+========================================================================================
+Flask>=3.1,<4
+
+
+========================================================================================
+FILE: sample_documents/README.md
+========================================================================================
+# Fictional upload test documents
+
+These PDFs contain entirely synthetic information for testing Step 3. They are not valid identity, income, or banking records and must not be used for real applications.
+
+Upload these three files on the supporting documents page:
+
+- `fictional_identity.pdf`
+- `fictional_income_proof.pdf`
+- `fictional_bank_statement.pdf`
+
+The app uses these three simple categories for development. A real bank may request additional documents during manual review.
+
+
+========================================================================================
+FILE: scripts/create_sample_documents.py
+========================================================================================
+"""Create three synthetic PDFs for manually testing the document upload step."""
+
+from pathlib import Path
+
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+
+
+OUTPUT_DIR = Path(__file__).resolve().parents[1] / "sample_documents"
+
+
+def make_pdf(filename: str, title: str, lines: list[str]) -> None:
+    path = OUTPUT_DIR / filename
+    pdf = canvas.Canvas(str(path), pagesize=A4)
+    _width, height = A4
+    pdf.setTitle(title)
+    pdf.setFont("Helvetica-Bold", 18)
+    pdf.drawString(64, height - 76, title)
+    pdf.setFont("Helvetica", 10)
+    pdf.setFillColorRGB(0.35, 0.4, 0.38)
+    y = height - 112
+    for line in lines:
+        pdf.drawString(64, y, line)
+        y -= 21
+    pdf.setFont("Helvetica-Oblique", 9)
+    pdf.drawString(64, 64, "FICTIONAL TEST DOCUMENT - CLEARPATH LOANS LEARNING PROJECT")
+    pdf.save()
+
+
+def main() -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    make_pdf(
+        "fictional_identity.pdf",
+        "Fictional Identity Document",
+        [
+            "Name: Sam Taylor",
+            "CIN number: TEST-ID-2026-001",
+            "This identity document is synthetic and for upload testing only.",
+        ],
+    )
+    make_pdf(
+        "fictional_income_proof.pdf",
+        "Fictional Proof of Income",
+        [
+            "Applicant: Sam Taylor",
+            "Employer: Example Studio SARL",
+            "Monthly income: 12,000 MAD",
+            "This income document is synthetic and for upload testing only.",
+        ],
+    )
+    make_pdf(
+        "fictional_bank_statement.pdf",
+        "Fictional Bank Statement",
+        [
+            "Account holder: Sam Taylor",
+            "Statement period: October 2026",
+            "This bank statement is synthetic and for upload testing only.",
+        ],
+    )
+
+
+if __name__ == "__main__":
+    main()
+
+
+========================================================================================
+FILE: scripts/export_project_txt.py
+========================================================================================
+"""Export the project's readable files into one review-friendly text file."""
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "PROJECT_CONTENT.txt"
+INCLUDED_NAMES = {".gitignore"}
+INCLUDED_SUFFIXES = {".py", ".md", ".txt", ".html", ".css", ".ini", ".toml", ".json"}
+EXCLUDED_PARTS = {".git", "__pycache__", ".pytest_cache", ".venv", "data"}
+
+
+def should_include(path: Path) -> bool:
+    if path == OUTPUT or any(part in EXCLUDED_PARTS for part in path.parts):
+        return False
+    return path.name in INCLUDED_NAMES or path.suffix.lower() in INCLUDED_SUFFIXES
+
+
+def main() -> None:
+    readable_files = sorted(
+        (path for path in ROOT.rglob("*") if path.is_file() and should_include(path)),
+        key=lambda path: path.relative_to(ROOT).as_posix().lower(),
+    )
+    skipped_files = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in ROOT.rglob("*")
+        if path.is_file()
+        and path != OUTPUT
+        and not should_include(path)
+        and not any(part in {".git", "__pycache__", ".pytest_cache", ".venv"} for part in path.parts)
+    )
+
+    sections = [
+        "CLEARPATH LOANS - PROJECT CONTENT EXPORT",
+        "Generated from the workspace source files.",
+        "Readable source files are included below; binary/runtime files are listed at the end.",
+        "",
+    ]
+    for path in readable_files:
+        relative = path.relative_to(ROOT).as_posix()
+        sections.extend(
+            [
+                "=" * 88,
+                f"FILE: {relative}",
+                "=" * 88,
+                path.read_text(encoding="utf-8"),
+                "",
+            ]
+        )
+
+    sections.extend(["=" * 88, "FILES NOT EMBEDDED AS TEXT", "=" * 88])
+    if skipped_files:
+        sections.extend(skipped_files)
+    else:
+        sections.append("None")
+
+    OUTPUT.write_text("\n".join(sections), encoding="utf-8")
+    print(f"Created {OUTPUT}")
+    print(f"Included readable files: {len(readable_files)}")
+    print(f"Listed skipped files: {len(skipped_files)}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+========================================================================================
+FILE: static/styles.css
+========================================================================================
+:root { --ink:#1c2b2a; --muted:#697774; --paper:#f5f7f3; --white:#fff; --line:#dce4de; --accent:#b8df67; --accent-dark:#83a93e; --warm:#f3c7a9; }
+* { box-sizing:border-box; }
+body { margin:0; color:var(--ink); background:var(--paper); font-family:'DM Sans',Arial,sans-serif; line-height:1.5; }
+a { color:inherit; text-decoration:none; }
+.site-header { height:82px; padding:0 clamp(24px,5vw,76px); display:flex; align-items:center; justify-content:space-between; background:rgba(245,247,243,.92); border-bottom:1px solid rgba(220,228,222,.7); }
+.brand { display:flex; align-items:center; gap:10px; font-family:Manrope,sans-serif; font-size:17px; font-weight:800; letter-spacing:-.04em; }
+.brand small { display:block; font:600 7px 'DM Sans',sans-serif; letter-spacing:.2em; color:var(--muted); margin-top:-2px; }
+.brand-mark { width:31px; height:31px; display:grid; place-items:center; border-radius:10px 10px 10px 3px; color:#1f3024; background:var(--accent); font-size:18px; }
+.nav-links { display:flex; align-items:center; gap:25px; color:var(--muted); font-size:14px; font-weight:600; }
+.signed-in { display:flex; align-items:center; gap:8px; color:var(--ink); }
+.status-dot, .mini-dot { width:7px; height:7px; border-radius:50%; display:inline-block; background:#86b74c; }
+.inline-form { margin:0; }
+.button { border:0; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; gap:17px; border-radius:8px; padding:14px 20px; font:700 14px 'DM Sans',sans-serif; transition:transform .15s ease, box-shadow .15s ease; }
+.button:hover { transform:translateY(-2px); box-shadow:0 8px 20px rgba(28,43,42,.12); }
+.button-accent { background:var(--accent); color:#203024; }
+.button-dark { background:var(--ink); color:white; }
+.button-ghost { background:transparent; color:var(--ink); padding:8px 0; }
+.button-small { padding:10px 16px; font-size:13px; }
+.button-full { width:100%; margin-top:10px; }
+.page-shell { max-width:1240px; margin:0 auto; padding-left:clamp(24px,5vw,76px); padding-right:clamp(24px,5vw,76px); }
+.hero { min-height:590px; display:grid; grid-template-columns:1fr 1fr; align-items:center; gap:40px; padding-top:60px; padding-bottom:66px; }
+.eyebrow, .step-label, .card-kicker { color:#78915a; font-size:11px; font-weight:700; letter-spacing:.15em; text-transform:uppercase; }
+h1,h2,h3 { font-family:Manrope,sans-serif; letter-spacing:-.055em; line-height:1.08; margin:0; }
+h1 { font-size:clamp(44px,5.2vw,72px); max-width:650px; margin-top:16px; }
+h1 em { color:#789746; font-style:normal; }
+.hero-text { color:var(--muted); font-size:17px; max-width:470px; margin:26px 0 31px; }
+.hero-actions { display:flex; align-items:center; gap:25px; flex-wrap:wrap; }
+.text-link { color:var(--ink); font-size:13px; font-weight:700; border-bottom:1px solid #9ba9a0; padding-bottom:3px; }
+.trust-row { display:flex; gap:24px; margin-top:73px; color:var(--muted); font-size:11px; }
+.trust-row strong { color:var(--ink); margin-right:5px; font-size:12px; }
+.hero-art { position:relative; min-height:430px; overflow:hidden; }
+.sun { position:absolute; width:300px; height:300px; border-radius:50%; background:var(--warm); right:70px; top:35px; opacity:.85; }
+.art-blob { position:absolute; width:160px; height:130px; border-radius:55% 45% 62% 38%; background:#c9ddae; left:22px; bottom:30px; transform:rotate(-20deg); }
+.art-grid { position:absolute; right:0; bottom:12px; width:280px; height:225px; opacity:.45; background-image:linear-gradient(#d4ddd5 1px,transparent 1px),linear-gradient(90deg,#d4ddd5 1px,transparent 1px); background-size:22px 22px; }
+.art-card { position:absolute; z-index:2; background:rgba(255,255,255,.94); border:1px solid rgba(255,255,255,.8); box-shadow:0 22px 45px rgba(60,78,67,.16); border-radius:11px; }
+.art-card-main { width:284px; padding:21px 22px; left:20%; top:120px; transform:rotate(-5deg); }
+.card-top { color:#89968f; display:flex; justify-content:space-between; font-size:8px; font-weight:700; letter-spacing:.13em; }
+.card-value { font:700 25px Manrope,sans-serif; letter-spacing:-.06em; margin:32px 0 20px; }
+.progress { height:6px; border-radius:9px; background:#ebeee9; overflow:hidden; }.progress span { width:66%; height:100%; display:block; background:var(--accent-dark); }
+.card-caption { color:#8a9790; font-size:10px; margin-top:10px; }
+.art-card-note { display:flex; align-items:center; gap:11px; padding:14px 18px; right:1%; bottom:67px; transform:rotate(4deg); }
+.art-card-note strong,.art-card-note small { display:block; }.art-card-note strong { font-size:12px; }.art-card-note small { color:#87948c; font-size:10px; margin-top:2px; }.check { display:grid; place-items:center; width:26px; height:26px; border-radius:50%; background:#e1efca; color:#6f9644; font-weight:700; }
+.feature-strip { display:grid; grid-template-columns:repeat(3,1fr); gap:30px; padding:40px max(24px,5vw); background:#eaf0e8; border-top:1px solid #dde6dd; }
+.feature-strip > div { max-width:310px; }.feature-icon { display:block; color:#789746; font-size:23px; margin-bottom:14px; }.feature-strip strong { font:700 15px Manrope,sans-serif; }.feature-strip p { color:var(--muted); font-size:12px; margin:7px 0 0; }
+.auth-page { min-height:calc(100vh - 140px); display:grid; grid-template-columns:1fr 1fr; gap:clamp(60px,10vw,150px); align-items:center; max-width:1080px; }
+.auth-intro h1 { font-size:clamp(40px,4.5vw,61px); margin-top:15px; }.auth-intro > p:not(.eyebrow) { color:var(--muted); max-width:390px; margin:24px 0 34px; }.security-note { display:flex; align-items:center; gap:12px; font-size:13px; }.security-note > span { display:grid; place-items:center; width:34px; height:34px; border-radius:50%; background:#e4efd4; color:#739947; }.security-note strong,.security-note small { display:block; }.security-note small { color:var(--muted); font-size:11px; margin-top:3px; }.form-card { background:var(--white); border:1px solid var(--line); box-shadow:0 16px 40px rgba(28,43,42,.06); border-radius:12px; padding:34px 38px; max-width:450px; width:100%; justify-self:end; }.form-heading { margin-bottom:26px; }.form-heading h2 { font-size:29px; margin-top:10px; }.form-heading p { color:var(--muted); font-size:13px; margin:8px 0 0; }.form-card label { display:block; margin:16px 0 7px; font-size:12px; font-weight:700; }.label-hint { color:#93a099; font-weight:400; margin-left:4px; }.form-card input { display:block; width:100%; padding:13px 14px; border:1px solid #d8e0da; border-radius:6px; outline:0; font:14px 'DM Sans',sans-serif; color:var(--ink); background:#fcfdfb; }.form-card input:focus { border-color:#94ba5e; box-shadow:0 0 0 3px #e7f1d8; }.form-card input::placeholder { color:#aab5af; }.form-footer { color:var(--muted); font-size:12px; text-align:center; margin:24px 0 0; }.form-footer a { color:#6d913e; font-weight:700; }.login-quote { border-left:2px solid var(--accent); padding:10px 0 10px 17px; color:#6c7972; font:italic 14px Georgia,serif; }.auth-page-login { padding-bottom:45px; }
+.flash-stack { position:fixed; z-index:10; right:24px; top:98px; max-width:360px; }.flash { border-radius:7px; box-shadow:0 8px 25px rgba(28,43,42,.1); padding:13px 16px; margin-bottom:9px; font-size:13px; background:white; border-left:4px solid #86b74c; }.flash-error { border-left-color:#d98869; }
+.dashboard { padding-top:67px; padding-bottom:80px; }.dashboard-top { display:flex; justify-content:space-between; gap:25px; align-items:flex-end; }.dashboard-top h1 { font-size:clamp(38px,4.4vw,59px); margin-top:13px; }.dashboard-lead { color:var(--muted); font-size:14px; max-width:510px; margin:19px 0 0; }.account-badge { display:flex; align-items:center; gap:11px; padding:11px 15px; border:1px solid var(--line); border-radius:9px; background:white; min-width:210px; }.avatar { display:grid; place-items:center; width:35px; height:35px; border-radius:50%; background:var(--warm); font-weight:700; }.account-badge strong,.account-badge small { display:block; }.account-badge strong { font-size:12px; }.account-badge small { color:var(--muted); font-size:10px; margin-top:2px; }.progress-card { background:white; border:1px solid var(--line); border-radius:11px; padding:29px 32px 31px; margin-top:55px; }.progress-heading { display:flex; justify-content:space-between; align-items:flex-start; }.progress-heading h2 { font-size:24px; margin-top:8px; }.progress-count { color:#76914d; font-size:12px; font-weight:700; background:#eff6e5; padding:7px 10px; border-radius:20px; }.journey-line { display:grid; grid-template-columns:auto 1fr auto 1fr auto 1fr auto; align-items:start; gap:12px; margin-top:31px; }.journey-step { min-width:92px; }.journey-step span { display:grid; place-items:center; width:33px; height:33px; border-radius:50%; border:1px solid #d4ded5; color:#9aa69f; font-size:11px; font-weight:700; }.journey-step.active span { border-color:#9fc067; background:#e5f1d3; color:#668c3d; }.journey-step strong,.journey-step small { display:block; }.journey-step strong { font-size:12px; margin-top:10px; }.journey-step small { color:#9aa69f; font-size:10px; margin-top:3px; }.journey-step.active small { color:#78a34b; }.journey-connector { height:1px; background:#dce4de; margin-top:16px; }.journey-connector.active { background:#a7c873; }.dashboard-grid { display:grid; grid-template-columns:1fr 1fr; gap:22px; margin-top:22px; }.welcome-card,.history-card { border-radius:11px; padding:28px 30px; min-height:210px; }.welcome-card { background:#e8f0df; }.history-card { background:white; border:1px solid var(--line); }.welcome-card h2 { font-size:25px; max-width:280px; margin-top:11px; }.welcome-card p { color:#637264; font-size:13px; max-width:390px; margin:14px 0 20px; }.coming-soon { color:#6b8f3f; font-size:11px; font-weight:700; }.coming-soon span { font-size:16px; margin-left:8px; }.empty-history { text-align:center; padding-top:20px; }.history-icon { display:block; color:#9bb270; font-size:28px; }.empty-history h3 { font-size:18px; margin-top:7px; }.empty-history p { color:var(--muted); font-size:12px; margin:7px 0 0; }
+.site-footer { min-height:58px; display:flex; justify-content:space-between; align-items:center; padding:0 max(24px,5vw); border-top:1px solid #dce4de; color:#8b9790; font-size:10px; }
+.application-page { padding-top:58px; padding-bottom:80px; }.application-heading { display:flex; justify-content:space-between; align-items:flex-end; gap:30px; }.application-heading h1 { font-size:clamp(42px,4.8vw,63px); margin-top:13px; }.application-lead { color:var(--muted); font-size:14px; max-width:540px; margin:20px 0 0; }.temporary-note { display:flex; align-items:center; gap:11px; padding:12px 15px; border:1px solid var(--line); border-radius:8px; background:white; min-width:220px; }.temporary-note > span { display:grid; place-items:center; width:29px; height:29px; border-radius:50%; background:#edf5e3; color:#80a651; }.temporary-note strong,.temporary-note small { display:block; }.temporary-note strong { font-size:12px; }.temporary-note small { color:var(--muted); font-size:10px; margin-top:2px; }.application-layout { display:grid; grid-template-columns:minmax(0,1fr) 280px; gap:23px; align-items:start; margin-top:45px; }.loan-form { max-width:none; padding:34px 38px; }.form-section-heading h2 { font-size:22px; margin-top:8px; }.form-section-spaced { margin-top:34px; padding-top:28px; border-top:1px solid #e5ebe6; }.form-row { display:grid; grid-template-columns:1fr 1fr; gap:18px; }.form-row-3 { grid-template-columns:repeat(3,1fr); }.loan-form select { display:block; width:100%; padding:13px 14px; border:1px solid #d8e0da; border-radius:6px; outline:0; font:14px 'DM Sans',sans-serif; color:var(--ink); background:#fcfdfb; }.loan-form select:focus { border-color:#94ba5e; box-shadow:0 0 0 3px #e7f1d8; }.form-actions { display:flex; align-items:center; justify-content:space-between; gap:20px; border-top:1px solid #e5ebe6; margin-top:35px; padding-top:26px; }.application-aside { position:sticky; top:25px; }.aside-card { border-radius:10px; background:#e8f0df; padding:25px 23px; }.aside-card h3 { font-size:22px; margin-top:12px; }.aside-card p { color:#637264; font-size:12px; margin:13px 0 22px; }.aside-rule { height:1px; background:#cbdabd; margin-bottom:17px; }.aside-status { display:flex; align-items:center; gap:8px; color:#6c8753; font-size:10px; font-weight:700; }
+.form-help { color:var(--muted); font-size:11px; margin:8px 0 0; }.form-action-group { display:flex; align-items:center; gap:20px; }.upload-list { display:grid; gap:12px; margin-top:25px; }.upload-field { display:flex; align-items:center; gap:13px; position:relative; border:1px solid #dce4de; border-radius:8px; padding:15px; cursor:pointer; transition:border-color .15s ease, background .15s ease; }.upload-field:hover { border-color:#9cbd6d; background:#fbfdf8; }.upload-field input { position:absolute; width:1px; height:1px; opacity:0; }.upload-field:focus-within { border-color:#94ba5e; box-shadow:0 0 0 3px #e7f1d8; }.upload-icon { display:grid; place-items:center; flex:0 0 38px; height:38px; border-radius:8px; background:#edf4e2; color:#6f9443; font-size:11px; font-weight:800; }.upload-copy { flex:1; min-width:0; }.upload-copy strong,.upload-copy small,.upload-copy em { display:block; }.upload-copy strong { font-size:13px; }.upload-copy small { color:var(--muted); font-size:10px; margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }.upload-copy em { color:#709344; font-size:10px; font-style:normal; font-weight:700; margin-top:4px; }.upload-action { color:#6e923f; font-size:11px; font-weight:700; white-space:nowrap; }.documents-layout .aside-card { background:#f2eadf; }.documents-layout .aside-status { color:#99734e; }
+.eligibility-layout { display:grid; grid-template-columns:minmax(0,1fr) 280px; gap:23px; align-items:start; margin-top:45px; }.result-card { max-width:none; padding:34px 38px; }.result-status { display:flex; align-items:center; gap:14px; border-radius:9px; margin-top:21px; padding:17px 19px; }.result-status h2 { font-size:25px; }.result-status-icon { display:grid; place-items:center; width:31px; height:31px; border-radius:50%; font-weight:800; font-size:18px; }.result-positive { background:#e8f2dc; color:#5f8538; }.result-positive .result-status-icon { background:#c9e19e; }.result-negative { background:#f7e7df; color:#9a6045; }.result-negative .result-status-icon { background:#edc4b2; }.result-review { background:#f2eadf; color:#94714d; }.result-review .result-status-icon { background:#e6cfb2; }.reason-list { border-top:1px solid #e5ebe6; margin-top:28px; padding-top:24px; }.reason-list h3 { font-size:16px; margin-bottom:14px; }.reason-item { display:flex; gap:9px; align-items:flex-start; }.reason-item span { color:#88a857; font-weight:800; }.reason-item p { color:#66746d; font-size:13px; margin:0 0 10px; }.demo-disclaimer { color:#8d9791; background:#f7f9f6; border-radius:6px; font-size:11px; line-height:1.5; margin-top:22px; padding:12px 14px; }.ready-heading { font-size:28px; margin-top:12px; }.ready-copy { color:var(--muted); font-size:13px; max-width:500px; margin:13px 0 24px; }.result-actions { display:flex; justify-content:space-between; margin-top:24px; padding:0 4px; }
+.generated-response { margin-top:24px; padding:17px 18px; border-radius:8px; background:#f6f8f4; border-left:3px solid #a7c873; }.generated-response p { color:#53635a; font-size:13px; line-height:1.65; margin:9px 0 0; }.source-list { border-top:1px solid #e5ebe6; margin-top:23px; padding-top:21px; }.source-list h3 { font-size:14px; margin-bottom:10px; }.source-list span { display:inline-block; color:#718d4b; background:#edf4e3; border-radius:4px; padding:5px 8px; margin:0 5px 5px 0; font-size:10px; }.source-list i { color:#8b9790; font-size:11px; font-style:normal; margin-right:5px; }
+@media (max-width:800px) { .hero,.auth-page { grid-template-columns:1fr; gap:30px; }.hero { padding-top:45px; }.hero-art { min-height:330px; }.trust-row { margin-top:40px; flex-wrap:wrap; }.feature-strip,.dashboard-grid { grid-template-columns:1fr; }.auth-page { padding-top:50px; padding-bottom:70px; }.form-card { justify-self:stretch; max-width:none; }.dashboard-top { align-items:flex-start; flex-direction:column; }.journey-line { gap:6px; }.journey-step { min-width:60px; }.journey-step strong { font-size:10px; }.journey-step small { font-size:9px; }.progress-card { padding-left:18px; padding-right:18px; }.application-heading { align-items:flex-start; flex-direction:column; }.application-layout { grid-template-columns:1fr; }.application-aside { position:static; }.form-row-3 { grid-template-columns:1fr; }.site-header { height:72px; }.nav-links { gap:13px; }.nav-links > a:first-child { display:none; } }
+@media (max-width:500px) { .hero-art { transform:scale(.9); transform-origin:center; margin:-25px -20px; }.form-card { padding:27px 22px; }.site-footer { align-items:flex-start; flex-direction:column; justify-content:center; gap:2px; padding-top:12px; padding-bottom:12px; }.journey-step span { width:28px; height:28px; }.journey-connector { margin-top:14px; }.dashboard { padding-top:42px; } }
+
+
+========================================================================================
+FILE: templates/application.html
+========================================================================================
+{% extends "base.html" %}
+{% block title %}Loan application · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="application-page page-shell">
+  <div class="application-heading">
+    <div>
+      <p class="eyebrow">Step 02 / loan details</p>
+      <h1>Tell us about your <em>plans.</em></h1>
+      <p class="application-lead">Enter your information to start a practice loan application. We’ll use these answers in a later step to explain the result clearly.</p>
+    </div>
+    <div class="temporary-note"><span>◷</span><div><strong>Saved for this session</strong><small>Your answers are temporary for now.</small></div></div>
+  </div>
+
+  <div class="application-layout">
+    <form class="loan-form form-card" method="post" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="form-section-heading"><span class="step-label">ABOUT YOU</span><h2>Basic information</h2></div>
+      <div class="form-row">
+        <div><label for="age">Age</label><input id="age" name="age" type="number" min="0" max="120" step="1" value="{{ application.get('age', '') }}" placeholder="e.g. 32" required></div>
+        <div><label for="employment">Employment status</label><select id="employment" name="employment" required>{% for option in ['Employed', 'Self-employed', 'Unemployed', 'Student', 'Retired'] %}<option value="{{ option }}" {% if application.get('employment') == option %}selected{% endif %}>{{ option }}</option>{% endfor %}</select></div>
+      </div>
+      <div class="form-section-heading form-section-spaced"><span class="step-label">MONTHLY BUDGET</span><h2>Income and expenses</h2></div>
+      <div class="form-row form-row-3">
+        <div><label for="monthly_income">Monthly income <span class="label-hint">MAD</span></label><input id="monthly_income" name="monthly_income" type="number" min="0" step="500" value="{{ application.get('monthly_income', '') }}" placeholder="0" required></div>
+        <div><label for="monthly_expenses">Monthly expenses <span class="label-hint">MAD</span></label><input id="monthly_expenses" name="monthly_expenses" type="number" min="0" step="500" value="{{ application.get('monthly_expenses', '') }}" placeholder="0" required></div>
+        <div><label for="existing_loan_payments">Existing loan payments <span class="label-hint">MAD</span></label><input id="existing_loan_payments" name="existing_loan_payments" type="number" min="0" step="500" value="{{ application.get('existing_loan_payments', '') }}" placeholder="0" required></div>
+      </div>
+      <div class="form-section-heading form-section-spaced"><span class="step-label">YOUR REQUEST</span><h2>Loan details</h2></div>
+      <div class="form-row">
+        <div><label for="requested_amount">Loan amount requested <span class="label-hint">MAD</span></label><input id="requested_amount" name="requested_amount" type="number" min="0" step="1000" value="{{ application.get('requested_amount', '') }}" placeholder="e.g. 50000" required></div>
+        <div><label for="repayment_months">Repayment period <span class="label-hint">months</span></label><input id="repayment_months" name="repayment_months" type="number" min="1" max="360" step="1" value="{{ application.get('repayment_months', '') }}" placeholder="e.g. 36" required></div>
+      </div>
+      <div class="form-actions"><a class="text-link" href="{{ url_for('dashboard') }}">← Back to dashboard</a><div class="form-action-group"><button class="button button-accent" type="submit">Save application <span>→</span></button>{% if session.get('loan_application') %}<a class="text-link" href="{{ url_for('documents') }}">Upload documents →</a>{% endif %}</div></div>
+    </form>
+    <aside class="application-aside"><div class="aside-card"><span class="card-kicker">A CLEAR PROCESS</span><h3>Information first. Decision later.</h3><p>This step only collects and validates your answers. Eligibility rules will be added separately after supporting documents.</p><div class="aside-rule"></div><div class="aside-status"><span class="status-dot"></span><span>Nothing is being decided yet</span></div></div></aside>
+  </div>
+</section>
+{% endblock %}
+
+
+========================================================================================
+FILE: templates/base.html
+========================================================================================
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="A simple, transparent loan application learning project.">
+    <title>{% block title %}ClearPath Loans{% endblock %}</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="{{ url_for('index') }}" aria-label="ClearPath Loans home">
+        <span class="brand-mark">C</span>
+        <span>ClearPath <small>LOANS</small></span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        {% if g.user %}
+          <span class="signed-in"><span class="status-dot"></span> Signed in</span>
+          <form method="post" action="{{ url_for('logout') }}" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="button button-ghost button-small" type="submit">Log out</button>
+          </form>
+        {% else %}
+          <a href="{{ url_for('login') }}">Log in</a>
+          <a class="button button-dark button-small" href="{{ url_for('signup') }}">Create account</a>
+        {% endif %}
+      </nav>
+    </header>
+
+    <main>
+      {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+          <div class="flash-stack" aria-live="polite">
+            {% for category, message in messages %}
+              <div class="flash flash-{{ category }}">{{ message }}</div>
+            {% endfor %}
+          </div>
+        {% endif %}
+      {% endwith %}
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer class="site-footer">
+      <span>© 2026 ClearPath Loans</span>
+      <span>Learning project · Fictional data only</span>
+    </footer>
+  </body>
+</html>
+
+
+========================================================================================
+FILE: templates/dashboard.html
+========================================================================================
+{% extends "base.html" %}
+{% block title %}Your dashboard · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="dashboard page-shell">
+  <div class="dashboard-top">
+    <div><p class="eyebrow">Your ClearPath space</p><h1>Good to see you, <em>{{ g.user['name'].split(' ')[0] }}.</em></h1><p class="dashboard-lead">Your account is ready. We’ll build your loan application journey one clear step at a time.</p></div>
+    <div class="account-badge"><span class="avatar">{{ g.user['name'][0]|upper }}</span><div><strong>{{ g.user['name'] }}</strong><small>{{ g.user['email'] }}</small></div></div>
+  </div>
+    {% set application_saved = session.get('loan_application') %}
+    {% set documents_saved = session.get('documents') %}
+    <div class="progress-card">
+    <div class="progress-heading"><div><span class="step-label">YOUR JOURNEY</span><h2>Application progress</h2></div><span class="progress-count">{% if documents_saved %}3{% elif application_saved %}2{% else %}1{% endif %} of 4</span></div>
+    <div class="journey-line"><div class="journey-step active"><span>01</span><strong>Account</strong><small>Complete</small></div><div class="journey-connector active"></div><div class="journey-step {% if application_saved %}active{% endif %}"><span>02</span><strong>Loan details</strong><small>{% if application_saved %}Saved{% else %}Next step{% endif %}</small></div><div class="journey-connector {% if application_saved %}active{% endif %}"></div><div class="journey-step {% if documents_saved %}active{% endif %}"><span>03</span><strong>Documents</strong><small>{% if documents_saved %}Saved{% else %}{% if application_saved %}Next step{% else %}Coming soon{% endif %}{% endif %}</small></div><div class="journey-connector {% if documents_saved %}active{% endif %}"></div><div class="journey-step"><span>04</span><strong>Result</strong><small>Coming soon</small></div></div>
+  </div>
+  <div class="dashboard-grid">
+    <div class="welcome-card"><span class="card-kicker">NEXT UP</span><h2>{% if documents_saved %}Your documents are ready.{% elif application_saved %}Upload your supporting documents.{% else %}Tell us about your plans.{% endif %}</h2><p>{% if documents_saved %}The application and documents are ready for the future eligibility-check step.{% else %}The loan application flow collects the details needed for the next stages. It will not make an eligibility decision yet.{% endif %}</p><a class="coming-soon" href="{% if documents_saved %}{{ url_for('documents') }}{% elif application_saved %}{{ url_for('documents') }}{% else %}{{ url_for('loan_application') }}{% endif %}">{% if documents_saved %}Review your documents{% elif application_saved %}Upload supporting documents{% else %}Start your application{% endif %} <span>→</span></a></div>
+    <div class="history-card"><span class="card-kicker">APPLICATION HISTORY</span><div class="empty-history"><span class="history-icon">◷</span><h3>No applications yet</h3><p>Your future applications and their status will appear here.</p></div></div>
+  </div>
+</section>
+{% endblock %}
+
+
+========================================================================================
+FILE: templates/documents.html
+========================================================================================
+{% extends "base.html" %}
+{% block title %}Supporting documents · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="application-page page-shell">
+  <div class="application-heading">
+    <div>
+      <p class="eyebrow">Step 03 / supporting documents</p>
+      <h1>Build a complete <em>file.</em></h1>
+      <p class="application-lead">Upload one fictional document for each simple category while developing.</p>
+    </div>
+    <div class="temporary-note"><span>◷</span><div><strong>Temporary uploads</strong><small>Files are not stored permanently.</small></div></div>
+  </div>
+
+  <div class="application-layout documents-layout">
+    <form class="loan-form form-card" method="post" enctype="multipart/form-data">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="form-section-heading"><span class="step-label">SIMPLE CHECKLIST</span><h2>Required documents</h2><p class="form-help">Allowed file types: PDF, PNG, JPG, JPEG · Maximum 10 MB per file</p></div>
+      <div class="upload-list">
+        {% for spec in document_specs %}
+        <label class="upload-field" for="document_{{ spec['id'] }}"><span class="upload-icon">{{ "%02d"|format(loop.index) }}</span><span class="upload-copy"><strong>{{ spec['label'] }}</strong><small>{{ spec['description'] }}</small>{% if documents.get(spec['id']) %}<em>Saved: {{ documents[spec['id']]['filename'] }}</em>{% endif %}</span><span class="upload-action">Choose file</span><input id="document_{{ spec['id'] }}" name="document_{{ spec['id'] }}" type="file" accept=".pdf,.png,.jpg,.jpeg" required></label>
+        {% endfor %}
+      </div>
+      <div class="form-actions"><a class="text-link" href="{{ url_for('loan_application') }}">← Back to application</a><div class="form-action-group"><button class="button button-accent" type="submit">Save documents <span>→</span></button>{% if session.get('documents') %}<a class="text-link" href="{{ url_for('eligibility') }}">Check policy gates →</a>{% endif %}</div></div>
+    </form>
+    <aside class="application-aside"><div class="aside-card"><span class="card-kicker">SIMPLE PROCESS</span><h3>Documents are one gate.</h3><p>Python checks the three required files first, then applies the Simple project policy to the application information.</p><div class="aside-rule"></div><div class="aside-status"><span class="status-dot"></span><span>RAG explains the result</span></div></div></aside>
+  </div>
+</section>
+{% endblock %}
+
+
+========================================================================================
+FILE: templates/eligibility.html
+========================================================================================
+{% extends "base.html" %}
+{% block title %}Policy review · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="application-page page-shell">
+  <div class="application-heading">
+    <div>
+      <p class="eyebrow">Step 04 / policy review</p>
+      <h1>A response grounded in <em>policy.</em></h1>
+      <p class="application-lead">This page checks the simple intake requirements and uses retrieved policy notes to explain what happens next.</p>
+    </div>
+    <div class="temporary-note"><span>⌁</span><div><strong>RAG-grounded response</strong><small>Retrieved policy notes are shown below.</small></div></div>
+  </div>
+
+  <div class="eligibility-layout">
+    <div class="result-card form-card">
+      {% if result %}
+        <span class="step-label">{{ result['bank'] }} · {{ result['product'] }}</span>
+        <div class="result-status {% if result['decision'] == 'approved' %}result-positive{% elif result['decision'] == 'refused' %}result-negative{% else %}result-review{% endif %}"><span class="result-status-icon">{% if result['decision'] == 'approved' %}✓{% elif result['decision'] == 'refused' %}×{% else %}!{% endif %}</span><h2>{{ result['status'] }}</h2></div>
+        {% if generated_response %}<div class="generated-response"><span class="card-kicker">APPLICANT RESPONSE</span><p>{{ generated_response['text'] }}</p></div>{% endif %}
+        <div class="reason-list"><h3>Structured policy checks</h3>{% for reason in result['reasons'] %}<div class="reason-item"><span>•</span><p>{{ reason }}</p></div>{% endfor %}</div>
+        {% if generated_response and generated_response['sources'] %}<div class="source-list"><h3>Retrieved policy sources</h3>{% for source in generated_response['sources'] %}<span>{{ source }}</span>{% if not loop.last %}<i>,</i>{% endif %}{% endfor %}</div>{% endif %}
+        <div class="demo-disclaimer">This result was calculated by Python using the Simple project policy. RAG only explains the structured result and cannot change it.</div>
+      {% else %}
+        <span class="step-label">READY TO CHECK</span>
+        <h2 class="ready-heading">Review the policy gates</h2>
+        <p class="ready-copy">Your application and uploaded documents are present. Run the policy checks to retrieve the relevant public policy notes and generate a grounded explanation.</p>
+        <form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="button button-accent button-full" type="submit">Review policy gates <span>→</span></button></form>
+      {% endif %}
+    </div>
+    <aside class="application-aside"><div class="aside-card"><span class="card-kicker">PROJECT POLICY</span><h3>Simple rules. Clear reasons.</h3><p>Python applies the configured project rules. RAG explains the result using the policy text without making a new decision.</p><div class="aside-rule"></div><div class="aside-status"><span class="status-dot"></span><span>Outcome is policy-driven</span></div></div></aside>
+  </div>
+  <div class="result-actions"><a class="text-link" href="{{ url_for('documents') }}">← Review documents</a><a class="text-link" href="{{ url_for('dashboard') }}">Back to dashboard →</a></div>
+</section>
+{% endblock %}
+
+
+========================================================================================
+FILE: templates/index.html
+========================================================================================
+{% extends "base.html" %}
+{% block title %}Simple, transparent borrowing · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="hero page-shell">
+  <div class="hero-copy">
+    <p class="eyebrow">A clearer way forward</p>
+    <h1>Loan decisions should be <em>easy to understand.</em></h1>
+    <p class="hero-text">ClearPath helps you prepare an application, understand the factors behind the result, and keep everything in one place.</p>
+    <div class="hero-actions">
+      <a class="button button-accent" href="{{ url_for('signup') }}">Create your account <span>→</span></a>
+      <a class="text-link" href="{{ url_for('login') }}">Already have an account? Log in</a>
+    </div>
+    <div class="trust-row">
+      <span><strong>01</strong> Secure account</span>
+      <span><strong>02</strong> Clear criteria</span>
+      <span><strong>03</strong> Your history</span>
+    </div>
+  </div>
+  <div class="hero-art" aria-hidden="true">
+    <div class="sun"></div>
+    <div class="art-card art-card-main">
+      <div class="card-top"><span>APPLICATION STATUS</span><span class="mini-dot"></span></div>
+      <div class="card-value">Ready to begin</div>
+      <div class="progress"><span></span></div>
+      <div class="card-caption">Your journey starts here</div>
+    </div>
+    <div class="art-card art-card-note"><span class="check">✓</span><div><strong>Built for clarity</strong><small>Every step, explained</small></div></div>
+    <div class="art-grid"></div>
+    <div class="art-blob"></div>
+  </div>
+</section>
+<section class="feature-strip">
+  <div><span class="feature-icon">↗</span><strong>One clear journey</strong><p>Apply, upload, and review without the guesswork.</p></div>
+  <div><span class="feature-icon">⌁</span><strong>Rules you can see</strong><p>Eligibility comes from explicit, understandable criteria.</p></div>
+  <div><span class="feature-icon">◷</span><strong>Progress that stays saved</strong><p>Return to your application history whenever you need it.</p></div>
+</section>
+{% endblock %}
+
+
+========================================================================================
+FILE: templates/login.html
+========================================================================================
+{% extends "base.html" %}
+{% block title %}Log in · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="auth-page auth-page-login page-shell">
+  <div class="auth-intro">
+    <p class="eyebrow">Welcome back</p>
+    <h1>Pick up where you <em>left off.</em></h1>
+    <p>Log in to continue your ClearPath journey and keep your application details together.</p>
+    <div class="login-quote">“Clarity is the first step toward confidence.”</div>
+  </div>
+  <div class="form-card">
+    <div class="form-heading"><span class="step-label">YOUR ACCOUNT</span><h2>Log in</h2><p>Enter the details you used to sign up.</p></div>
+    <form method="post" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="email">Email address</label>
+      <input id="email" name="email" type="email" value="{{ email|default('') }}" autocomplete="email" placeholder="you@example.com" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
+      <button class="button button-accent button-full" type="submit">Log in <span>→</span></button>
+    </form>
+    <p class="form-footer">New to ClearPath? <a href="{{ url_for('signup') }}">Create an account</a></p>
+  </div>
+</section>
+{% endblock %}
+
+
+========================================================================================
+FILE: templates/signup.html
+========================================================================================
+{% extends "base.html" %}
+{% block title %}Create an account · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="auth-page page-shell">
+  <div class="auth-intro">
+    <p class="eyebrow">Start here</p>
+    <h1>Make your next step <em>clear.</em></h1>
+    <p>Create an account to begin your fictional loan application. Your password is stored as a secure hash.</p>
+    <div class="security-note"><span>⌾</span><div><strong>Your information is protected</strong><small>Passwords are never stored as plain text.</small></div></div>
+  </div>
+  <div class="form-card">
+    <div class="form-heading"><span class="step-label">STEP 01 / ACCOUNT</span><h2>Create your account</h2><p>Use fictional details while developing.</p></div>
+    <form method="post" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="name">Full name</label>
+      <input id="name" name="name" type="text" value="{{ name|default('') }}" autocomplete="name" placeholder="e.g. Sam Taylor" required autofocus>
+      <label for="email">Email address</label>
+      <input id="email" name="email" type="email" value="{{ email|default('') }}" autocomplete="email" placeholder="you@example.com" required>
+      <label for="password">Password <span class="label-hint">8+ characters</span></label>
+      <input id="password" name="password" type="password" autocomplete="new-password" placeholder="Create a password" required>
+      <label for="confirm_password">Confirm password</label>
+      <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" placeholder="Repeat your password" required>
+      <button class="button button-accent button-full" type="submit">Create account <span>→</span></button>
+    </form>
+    <p class="form-footer">Already have an account? <a href="{{ url_for('login') }}">Log in</a></p>
+  </div>
+</section>
+{% endblock %}
+
+
+========================================================================================
+FILE: tests/test_auth.py
+========================================================================================
+import sqlite3
+from io import BytesIO
+
+import pytest
+
+from app import create_app
+from eligibility import required_document_specs
+
+
+@pytest.fixture()
+def client(tmp_path):
+    app = create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "test-secret",
+            "DATABASE": str(tmp_path / "test.db"),
+            "TEMP_DOCUMENTS_PATH": str(tmp_path / "tmp_documents"),
+        }
+    )
+    return app.test_client()
+
+
+def csrf(client):
+    with client.session_transaction() as session:
+        return session["csrf_token"]
+
+
+def test_dashboard_requires_login(client):
+    response = client.get("/dashboard")
+    assert response.status_code == 302
+    assert "/login" in response.headers["Location"]
+
+
+def test_user_can_signup_login_and_logout(client):
+    response = client.get("/signup")
+    assert response.status_code == 200
+    token = csrf(client)
+
+    response = client.post(
+        "/signup",
+        data={
+            "csrf_token": token,
+            "name": "Fictional Applicant",
+            "email": "applicant@example.com",
+            "password": "correct horse battery",
+            "confirm_password": "correct horse battery",
+        },
+    )
+    assert response.status_code == 302
+    assert "/login" in response.headers["Location"]
+
+    response = client.get("/login")
+    token = csrf(client)
+    response = client.post(
+        "/login",
+        data={
+            "csrf_token": token,
+            "email": "APPLICANT@example.com",
+            "password": "correct horse battery",
+        },
+    )
+    assert response.status_code == 302
+    assert "/dashboard" in response.headers["Location"]
+
+    response = client.get("/dashboard")
+    assert response.status_code == 200
+    assert b"Fictional Applicant" in response.data
+    assert b"applicant@example.com" in response.data
+
+    with client.session_transaction() as session:
+        logout_token = session["csrf_token"]
+    response = client.post("/logout", data={"csrf_token": logout_token})
+    assert response.status_code == 302
+    assert "/" in response.headers["Location"]
+    assert client.get("/dashboard").status_code == 302
+
+
+def test_password_is_hashed_and_duplicate_email_is_rejected(client):
+    client.get("/signup")
+    token = csrf(client)
+    payload = {
+        "csrf_token": token,
+        "name": "First Applicant",
+        "email": "same@example.com",
+        "password": "strong password",
+        "confirm_password": "strong password",
+    }
+    client.post("/signup", data=payload)
+
+    database = client.application.config["DATABASE"]
+    with sqlite3.connect(database) as db:
+        stored_password = db.execute("SELECT password_hash FROM users").fetchone()[0]
+    assert stored_password != payload["password"]
+    assert stored_password.startswith("scrypt:") or stored_password.startswith("pbkdf2:")
+
+    client.get("/signup")
+    payload["csrf_token"] = csrf(client)
+    payload["name"] = "Second Applicant"
+    response = client.post("/signup", data=payload)
+    assert response.status_code == 200
+    assert b"already exists" in response.data
+
+
+def login_user(client, email="applicant@example.com"):
+    client.get("/login")
+    return client.post(
+        "/login",
+        data={
+            "csrf_token": csrf(client),
+            "email": email,
+            "password": "correct horse battery",
+        },
+    )
+
+
+def test_loan_application_is_protected_and_saved_in_session(client):
+    client.get("/signup")
+    client.post(
+        "/signup",
+        data={
+            "csrf_token": csrf(client),
+            "name": "Fictional Applicant",
+            "email": "applicant@example.com",
+            "password": "correct horse battery",
+            "confirm_password": "correct horse battery",
+        },
+    )
+    login_user(client)
+
+    response = client.get("/application")
+    assert response.status_code == 200
+    assert b"Tell us about your" in response.data
+
+    response = client.post(
+        "/application",
+        data={
+            "csrf_token": csrf(client),
+            "age": "17",
+            "employment": "Employed",
+            "monthly_income": "10000",
+            "monthly_expenses": "3000",
+            "existing_loan_payments": "0",
+            "requested_amount": "50000",
+            "repayment_months": "36",
+        },
+    )
+    assert response.status_code == 200
+    assert b"at least 18" in response.data
+
+    response = client.post(
+        "/application",
+        data={
+            "csrf_token": csrf(client),
+            "age": "32",
+            "employment": "Employed",
+            "monthly_income": "10000",
+            "monthly_expenses": "3000",
+            "existing_loan_payments": "1000",
+            "requested_amount": "50000",
+            "repayment_months": "36",
+        },
+    )
+    assert response.status_code == 302
+    assert "/application" in response.headers["Location"]
+
+    with client.session_transaction() as session:
+        assert session["loan_application"]["age"] == 32
+        assert session["loan_application"]["requested_amount"] == 50000.0
+
+    response = client.get("/application")
+    assert b"10000.0" in response.data
+    assert b"Nothing is being decided yet" in response.data
+
+
+def save_loan_application(client):
+    client.post(
+        "/application",
+        data={
+            "csrf_token": csrf(client),
+            "age": "32",
+            "employment": "Employed",
+            "monthly_income": "10000",
+            "monthly_expenses": "3000",
+            "existing_loan_payments": "1000",
+            "requested_amount": "50000",
+            "repayment_months": "36",
+        },
+    )
+
+
+def test_documents_require_application_and_save_temporary_files(client, tmp_path):
+    client.get("/signup")
+    client.post(
+        "/signup",
+        data={
+            "csrf_token": csrf(client),
+            "name": "Document Applicant",
+            "email": "documents@example.com",
+            "password": "correct horse battery",
+            "confirm_password": "correct horse battery",
+        },
+    )
+    login_user(client, "documents@example.com")
+
+    response = client.get("/documents")
+    assert response.status_code == 302
+    assert "/application" in response.headers["Location"]
+
+    save_loan_application(client)
+    response = client.post(
+        "/documents",
+        data=document_payload(client),
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 302
+    assert "/documents" in response.headers["Location"]
+
+    with client.session_transaction() as session:
+        documents = session["documents"]
+        document_key = session["document_key"]
+        assert documents["identity"]["filename"] == "identity.pdf"
+        assert "content" not in documents["identity"]
+
+    document_dir = tmp_path / "tmp_documents" / document_key
+    assert (document_dir / "identity.pdf").read_bytes() == b"fictional identity"
+    assert (document_dir / "bank_statement.pdf").read_bytes() == b"fictional bank_statement"
+
+
+def test_documents_reject_missing_invalid_and_oversized_files(client):
+    client.get("/signup")
+    client.post(
+        "/signup",
+        data={
+            "csrf_token": csrf(client),
+            "name": "Upload Applicant",
+            "email": "uploads@example.com",
+            "password": "correct horse battery",
+            "confirm_password": "correct horse battery",
+        },
+    )
+    login_user(client, "uploads@example.com")
+    save_loan_application(client)
+
+    missing_data = document_payload(client)
+    missing_data.pop("document_bank_statement")
+    missing_response = client.post("/documents", data=missing_data, content_type="multipart/form-data")
+    assert b"required documents" in missing_response.data
+
+    invalid_data = document_payload(client)
+    invalid_data["document_identity"] = (BytesIO(b"identity"), "identity.exe")
+    invalid_response = client.post(
+        "/documents",
+        data=invalid_data,
+        content_type="multipart/form-data",
+    )
+    assert b"must be a PDF, PNG, JPG, or JPEG" in invalid_response.data
+
+    oversized_data = document_payload(client)
+    oversized_data["document_identity"] = (
+        BytesIO(b"x" * (10 * 1024 * 1024 + 1)),
+        "identity.pdf",
+    )
+    oversized_response = client.post(
+        "/documents",
+        data=oversized_data,
+        content_type="multipart/form-data",
+    )
+    assert b"10 MB or smaller" in oversized_response.data
+
+
+def document_payload(client):
+    with client.session_transaction() as session:
+        specs = required_document_specs(session["loan_application"])
+    data = {"csrf_token": csrf(client)}
+    for spec in specs:
+        data[f"document_{spec['id']}"] = (
+            BytesIO(f"fictional {spec['id']}".encode()),
+            f"{spec['id']}.pdf",
+        )
+    return data
+
+
+========================================================================================
+FILE: tests/test_eligibility.py
+========================================================================================
+from eligibility import evaluate_eligibility, required_document_specs
+from rag import generate_rag_response, retrieve_policy_passages
+
+
+BASE_APPLICATION = {
+    "age": 32,
+    "employment": "Employed",
+    "monthly_income": 12000.0,
+    "monthly_expenses": 3000.0,
+    "existing_loan_payments": 500.0,
+    "requested_amount": 50000.0,
+    "repayment_months": 36,
+}
+
+
+def complete_documents(application=BASE_APPLICATION):
+    return {spec["id"]: {"filename": f"{spec['id']}.pdf"} for spec in required_document_specs(application)}
+
+
+def test_prototype_uses_three_simple_document_categories():
+    specs = required_document_specs(BASE_APPLICATION)
+    ids = {spec["id"] for spec in specs}
+
+    assert ids == {"identity", "income_proof", "bank_statement"}
+
+
+def test_missing_documents_require_manual_review():
+    documents = complete_documents()
+    documents.pop("bank_statement")
+
+    result = evaluate_eligibility(BASE_APPLICATION, documents)
+
+    assert result["decision"] == "manual_review_required"
+    assert result["status"] == "Manual review required"
+    assert "Missing required document: Bank statement" in result["reasons"]
+
+
+def test_complete_file_can_be_approved_under_project_policy():
+    result = evaluate_eligibility(BASE_APPLICATION, complete_documents())
+
+    assert result["status"] == "Approved under project policy"
+    assert result["decision"] == "approved"
+    assert result["estimated_payment"] > 0
+    assert result["debt_ratio"] <= 0.40
+    assert result["remaining_income"] >= 0
+
+
+def test_failed_rule_is_refused_under_project_policy():
+    application = {**BASE_APPLICATION, "existing_loan_payments": 5000.0}
+    result = evaluate_eligibility(application, complete_documents())
+
+    assert result["decision"] == "refused"
+    assert result["status"] == "Refused under project policy"
+    assert any("40% maximum" in reason for reason in result["reasons"])
+
+
+def test_underage_applicant_is_refused_under_project_policy():
+    application = {**BASE_APPLICATION, "age": 17}
+    result = evaluate_eligibility(application, complete_documents())
+
+    assert result["status"] == "Refused under project policy"
+    assert "at least 18" in result["reasons"][0]
+
+
+def test_rag_retrieves_policy_notes_and_generates_grounded_response():
+    result = evaluate_eligibility(BASE_APPLICATION, complete_documents())
+    response = generate_rag_response(result)
+
+    assert response["mode"] == "local-policy-grounded"
+    assert response["sources"]
+    assert "Approved under project policy" in response["text"]
+    assert "# Simple project policy" not in response["text"]
+    assert len(response["sources"]) == len(set(response["sources"]))
+    assert retrieve_policy_passages("Moroccan bank solvency report documents")
+
+
+========================================================================================
+FILES NOT EMBEDDED AS TEXT
+========================================================================================
+data/loan.db
+data/tmp_documents/JnzJlt3sQKy9mm8Xy0nuWKTP7zFeEQ3w/bank_statement.pdf
+data/tmp_documents/JnzJlt3sQKy9mm8Xy0nuWKTP7zFeEQ3w/identity.pdf
+data/tmp_documents/JnzJlt3sQKy9mm8Xy0nuWKTP7zFeEQ3w/income_proof.pdf
+data/tmp_documents/mI4aTJ8bCDc4EPgdmSUTNX0RtB-zYCzm/bank_statement.pdf
+data/tmp_documents/mI4aTJ8bCDc4EPgdmSUTNX0RtB-zYCzm/identity.pdf
+data/tmp_documents/mI4aTJ8bCDc4EPgdmSUTNX0RtB-zYCzm/income_proof.pdf
+sample_documents/fictional_address_proof.pdf
+sample_documents/fictional_bank_statement.pdf
+sample_documents/fictional_bank_statements.pdf
+sample_documents/fictional_identity.pdf
+sample_documents/fictional_identity_document.pdf
+sample_documents/fictional_income_proof.pdf
+sample_documents/fictional_national_id.pdf
+sample_documents/fictional_rib_or_cheque.pdf
+sample_documents/fictional_salary_slips.pdf
+sample_documents/fictional_work_certificate.pdf

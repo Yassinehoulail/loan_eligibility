@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Create an account · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="auth-page page-shell">
+  <div class="auth-intro">
+    <p class="eyebrow">Start here</p>
+    <h1>Make your next step <em>clear.</em></h1>
+    <p>Create an account to begin your fictional loan application. Your password is stored as a secure hash.</p>
+    <div class="security-note"><span>⌾</span><div><strong>Your information is protected</strong><small>Passwords are never stored as plain text.</small></div></div>
+  </div>
+  <div class="form-card">
+    <div class="form-heading"><span class="step-label">STEP 01 / ACCOUNT</span><h2>Create your account</h2><p>Use fictional details while developing.</p></div>
+    <form method="post" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="name">Full name</label>
+      <input id="name" name="name" type="text" value="{{ name|default('') }}" autocomplete="name" placeholder="e.g. Sam Taylor" required autofocus>
+      <label for="email">Email address</label>
+      <input id="email" name="email" type="email" value="{{ email|default('') }}" autocomplete="email" placeholder="you@example.com" required>
+      <label for="password">Password <span class="label-hint">8+ characters</span></label>
+      <input id="password" name="password" type="password" autocomplete="new-password" placeholder="Create a password" required>
+      <label for="confirm_password">Confirm password</label>
+      <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" placeholder="Repeat your password" required>
+      <button class="button button-accent button-full" type="submit">Create account <span>→</span></button>
+    </form>
+    <p class="form-footer">Already have an account? <a href="{{ url_for('login') }}">Log in</a></p>
+  </div>
+</section>
+{% endblock %}

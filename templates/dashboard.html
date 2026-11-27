@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Your dashboard · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="dashboard page-shell">
+  <div class="dashboard-top">
+    <div><p class="eyebrow">Your ClearPath space</p><h1>Good to see you, <em>{{ g.user['name'].split(' ')[0] }}.</em></h1><p class="dashboard-lead">Your account is ready. We’ll build your loan application journey one clear step at a time.</p></div>
+    <div class="account-badge"><span class="avatar">{{ g.user['name'][0]|upper }}</span><div><strong>{{ g.user['name'] }}</strong><small>{{ g.user['email'] }}</small></div></div>
+  </div>
+    {% set application_saved = session.get('loan_application') %}
+    {% set documents_saved = session.get('documents') %}
+    <div class="progress-card">
+    <div class="progress-heading"><div><span class="step-label">YOUR JOURNEY</span><h2>Application progress</h2></div><span class="progress-count">{% if documents_saved %}3{% elif application_saved %}2{% else %}1{% endif %} of 4</span></div>
+    <div class="journey-line"><div class="journey-step active"><span>01</span><strong>Account</strong><small>Complete</small></div><div class="journey-connector active"></div><div class="journey-step {% if application_saved %}active{% endif %}"><span>02</span><strong>Loan details</strong><small>{% if application_saved %}Saved{% else %}Next step{% endif %}</small></div><div class="journey-connector {% if application_saved %}active{% endif %}"></div><div class="journey-step {% if documents_saved %}active{% endif %}"><span>03</span><strong>Documents</strong><small>{% if documents_saved %}Saved{% else %}{% if application_saved %}Next step{% else %}Coming soon{% endif %}{% endif %}</small></div><div class="journey-connector {% if documents_saved %}active{% endif %}"></div><div class="journey-step"><span>04</span><strong>Result</strong><small>Coming soon</small></div></div>
+  </div>
+  <div class="dashboard-grid">
+    <div class="welcome-card"><span class="card-kicker">NEXT UP</span><h2>{% if documents_saved %}Your documents are ready.{% elif application_saved %}Upload your supporting documents.{% else %}Tell us about your plans.{% endif %}</h2><p>{% if documents_saved %}The application and documents are ready for the future eligibility-check step.{% else %}The loan application flow collects the details needed for the next stages. It will not make an eligibility decision yet.{% endif %}</p><a class="coming-soon" href="{% if documents_saved %}{{ url_for('documents') }}{% elif application_saved %}{{ url_for('documents') }}{% else %}{{ url_for('loan_application') }}{% endif %}">{% if documents_saved %}Review your documents{% elif application_saved %}Upload supporting documents{% else %}Start your application{% endif %} <span>→</span></a></div>
+    <div class="history-card"><span class="card-kicker">APPLICATION HISTORY</span><div class="empty-history"><span class="history-icon">◷</span><h3>No applications yet</h3><p>Your future applications and their status will appear here.</p></div></div>
+  </div>
+</section>
+{% endblock %}

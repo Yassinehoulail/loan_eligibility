@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Log in · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="auth-page auth-page-login page-shell">
+  <div class="auth-intro">
+    <p class="eyebrow">Welcome back</p>
+    <h1>Pick up where you <em>left off.</em></h1>
+    <p>Log in to continue your ClearPath journey and keep your application details together.</p>
+    <div class="login-quote">“Clarity is the first step toward confidence.”</div>
+  </div>
+  <div class="form-card">
+    <div class="form-heading"><span class="step-label">YOUR ACCOUNT</span><h2>Log in</h2><p>Enter the details you used to sign up.</p></div>
+    <form method="post" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="email">Email address</label>
+      <input id="email" name="email" type="email" value="{{ email|default('') }}" autocomplete="email" placeholder="you@example.com" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
+      <button class="button button-accent button-full" type="submit">Log in <span>→</span></button>
+    </form>
+    <p class="form-footer">New to ClearPath? <a href="{{ url_for('signup') }}">Create an account</a></p>
+  </div>
+</section>
+{% endblock %}
