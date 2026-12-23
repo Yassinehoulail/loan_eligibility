@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Confirm identity details · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="application-page page-shell">
+  <div class="application-heading">
+    <div>
+      <p class="eyebrow">Step 04 / identity details</p>
+      <h1>Confirm your <em>identity details.</em></h1>
+      <p class="application-lead">OCR prepares a draft from the CIN recto and verso. Check every value and correct it before continuing.</p>
+    </div>
+    <div class="temporary-note"><span>⌁</span><div><strong>Applicant confirmation</strong><small>OCR never replaces your review.</small></div></div>
+  </div>
+
+  <div class="application-layout">
+    <form class="loan-form form-card" method="post">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      {% if details %}<p class="form-help">OCR status: {{ details['ocr_status'] }} · Confidence: {{ "%.0f"|format(details['ocr_confidence'] * 100) }}%</p>{% endif %}
+      <div class="form-row">
+        <div><label for="first_name">First name</label><input id="first_name" name="first_name" value="{{ fields.get('first_name', '') }}" required></div>
+        <div><label for="last_name">Last name</label><input id="last_name" name="last_name" value="{{ fields.get('last_name', '') }}" required></div>
+      </div>
+      <div class="form-row">
+        <div><label for="birth_date">Date of birth</label><input id="birth_date" name="birth_date" value="{{ fields.get('birth_date', '') }}" placeholder="DD.MM.YYYY" required></div>
+        <div><label for="national_id_number">National ID number</label><input id="national_id_number" name="national_id_number" value="{{ fields.get('national_id_number', '') }}" required></div>
+      </div>
+      <div class="form-row">
+        <div><label for="sex">Sex</label><input id="sex" name="sex" value="{{ fields.get('sex', '') }}" maxlength="1"></div>
+        <div><label for="address">Address</label><input id="address" name="address" value="{{ fields.get('address', '') }}"></div>
+      </div>
+      <div class="form-actions"><a class="text-link" href="{{ url_for('documents') }}">← Review uploads</a><button class="button button-accent" type="submit">Confirm and continue <span>→</span></button></div>
+    </form>
+    <aside class="application-aside"><div class="aside-card"><span class="card-kicker">IMPORTANT</span><h3>Review every field.</h3><p>A reviewer will see the confirmed values alongside the recto, verso, extracted portrait, and verification history.</p><div class="aside-rule"></div><div class="aside-status"><span class="status-dot"></span><span>Editable before submission</span></div></div></aside>
+  </div>
+</section>
+{% endblock %}

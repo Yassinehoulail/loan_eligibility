@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Vérification d’identité · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="application-page page-shell">
+  <div class="application-heading">
+    <div>
+      <p class="eyebrow">Étape 04 / sécurité</p>
+      <h1>Vérification de votre <em>identité.</em></h1>
+      <p class="application-lead">Nous comparons le portrait extrait de votre carte nationale avec une capture réalisée par votre caméra.</p>
+    </div>
+    <div class="temporary-note"><span>⌁</span><div><strong>Vérification temporaire</strong><small>Les captures restent dans votre session.</small></div></div>
+  </div>
+
+  {% if result %}
+  <div class="biometric-result {% if result['status'] == 'VERIFIED' %}biometric-success{% elif result['status'] == 'NOT_VERIFIED' %}biometric-failure{% else %}biometric-review{% endif %}">
+    <span class="result-status-icon">{% if result['status'] == 'VERIFIED' %}✓{% else %}×{% endif %}</span>
+    <div><strong>{% if result['status'] == 'VERIFIED' %}Identité vérifiée{% else %}Vérification non concluante{% endif %}</strong><p>{{ result['message'] }}</p></div>
+  </div>
+  {% endif %}
+
+  <div class="biometric-layout">
+    <div class="biometric-card form-card">
+      <span class="step-label">CARTE D’IDENTITÉ</span>
+      <h2>Portrait extrait</h2>
+      {% if portrait_url %}
+      <div class="portrait-preview"><img src="{{ portrait_url }}" alt="Portrait extrait de la carte d’identité"></div>
+      {% else %}
+      <div class="portrait-placeholder">Portrait indisponible</div>
+      {% endif %}
+      {% if preparation_error %}<p class="form-error">{{ preparation_error }}</p>{% else %}<p class="form-help">Le portrait principal est détecté automatiquement, sans coordonnées fixes. Les autres visages éventuels ne sont pas utilisés.</p>{% endif %}
+    </div>
+
+    <div class="biometric-card form-card">
+      <span class="step-label">CAPTURE EN DIRECT</span>
+      <h2>Caméra en direct</h2>
+      <div class="camera-frame"><video id="webcam" autoplay muted playsinline></video><div id="camera-placeholder">Activez votre caméra<br><small>Autorisez l’accès lorsque le navigateur le demande.</small></div></div>
+      <p class="liveness-challenge"><strong>Contrôle de présence :</strong> {{ challenge }} puis appuyez sur « Capturer ».</p>
+      <p class="form-help">Le contrôle anti-spoofing serveur doit confirmer qu’il s’agit d’une personne réelle. Une simple photo ou vidéo ne doit jamais être acceptée automatiquement.</p>
+      <button class="button button-secondary" id="start-camera" type="button">Activer la caméra</button>
+      <button class="button button-accent" id="capture-face" type="button" disabled>Capturer et vérifier <span>→</span></button>
+      <form id="verification-form" method="post" hidden>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="capture_data_url" id="capture-data-url">
+        <input type="hidden" name="capture_sequence_json" id="capture-sequence-json">
+        <input type="hidden" name="liveness_challenge" value="{{ challenge }}">
+      </form>
+    </div>
+  </div>
+
+  <div class="biometric-steps"><span>1. Extraction du portrait</span><span>2. Détection et alignement</span><span>3. ArcFace + similarité cosinus</span><span>4. Anti-spoofing</span></div>
+  <div class="form-actions biometric-actions"><a class="text-link" href="{{ url_for('documents') }}">← Revoir les documents</a>{% if result and result['status'] == 'VERIFIED' %}<a class="button button-accent" href="{{ url_for('eligibility') }}">Continuer la demande <span>→</span></a>{% elif result %}<a class="button button-secondary" href="{{ url_for('identity_verification') }}">Réessayer la capture</a>{% endif %}</div>
+</section>
+<script src="{{ url_for('static', filename='biometric.js') }}"></script>
+{% endblock %}

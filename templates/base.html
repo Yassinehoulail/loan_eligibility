@@ -19,6 +19,7 @@
       <nav class="nav-links" aria-label="Main navigation">
         {% if g.user %}
           <span class="signed-in"><span class="status-dot"></span> Signed in</span>
+          {% if g.user['role'] == 'reviewer' %}<a href="{{ url_for('reviewer_dashboard') }}">Reviewer queue</a>{% endif %}
           <form method="post" action="{{ url_for('logout') }}" class="inline-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="button button-ghost button-small" type="submit">Log out</button>

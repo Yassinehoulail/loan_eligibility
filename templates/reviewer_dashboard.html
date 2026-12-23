@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Reviewer dashboard · ClearPath Loans{% endblock %}
+{% block content %}
+<section class="application-page page-shell">
+  <div class="application-heading">
+    <div><p class="eyebrow">Protected reviewer space</p><h1>Identity <em>review queue.</em></h1><p class="application-lead">Review applicants without changing the structured loan-policy calculation.</p></div>
+    <div class="temporary-note"><span>⌁</span><div><strong>Audit logged</strong><small>Every reviewer decision is recorded.</small></div></div>
+  </div>
+  <div class="reviewer-table form-card">
+    <table><thead><tr><th>Applicant</th><th>Application</th><th>OCR</th><th>Verification</th><th>Updated</th><th></th></tr></thead><tbody>
+    {% for item in applications %}<tr><td><strong>{{ item['applicant_name'] }}</strong><small>{{ item['applicant_email'] }}</small></td><td>#{{ item['id'] }}<small>{{ item['status'] }}</small></td><td>{{ item['ocr_status'] or 'Not started' }}<small>{% if item['identity_confirmed'] %}Confirmed{% else %}Pending{% endif %}</small></td><td>{{ item['verification_status'] or 'Not started' }}</td><td>{{ item['updated_at'] }}</td><td><a class="text-link" href="{{ url_for('reviewer_application', application_id=item['id']) }}">Open →</a></td></tr>{% else %}<tr><td colspan="6">No applications are ready for review.</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+</section>
+{% endblock %}

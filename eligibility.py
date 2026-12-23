@@ -11,6 +11,14 @@ import math
 
 BANK_NAME = "Project policy"
 PRODUCT_NAME = "Personal loan"
+LOAN_TYPES = (
+    {"id": "personal", "label": "Personal loan"},
+    {"id": "auto", "label": "Auto loan"},
+    {"id": "education", "label": "Education loan"},
+    {"id": "medical", "label": "Medical loan"},
+    {"id": "small_business", "label": "Small business loan"},
+)
+LOAN_TYPE_LABELS = {item["id"]: item["label"] for item in LOAN_TYPES}
 POLICY_NAME = "Simple project policy"
 POLICY_VERSION = "project-policy-1.0"
 ANNUAL_RATE = 0.12
@@ -22,7 +30,8 @@ MAX_MONTHS = 60
 MAX_DEBT_RATIO = 0.40
 
 REQUIRED_DOCUMENTS = (
-    {"id": "identity", "label": "Identity document", "description": "CIN / national identity card"},
+    {"id": "identity_recto", "label": "Moroccan CIN — recto", "description": "Front side of the national identity card"},
+    {"id": "identity_verso", "label": "Moroccan CIN — verso", "description": "Back side of the national identity card"},
     {"id": "income_proof", "label": "Proof of income", "description": "Payslip, salary certificate, pension notice, or other income proof"},
     {"id": "bank_statement", "label": "Bank statement", "description": "One PDF containing recent account activity"},
 )
@@ -57,12 +66,14 @@ def evaluate_eligibility(
         return _result("Manual review required", [error], {"required_document_ids": sorted(required_ids)})
 
     age, income, expenses, existing_payments, amount, months = parsed
+    product_name = LOAN_TYPE_LABELS.get(application.get("loan_type", "personal"), PRODUCT_NAME)
 
     if age < MIN_AGE:
         return _result(
             "Refused under project policy",
             [f"The applicant must be at least {MIN_AGE} years old."],
             {"required_document_ids": sorted(required_ids)},
+            product=product_name,
         )
     if not MIN_AMOUNT <= amount <= MAX_AMOUNT:
         return _result(
@@ -93,13 +104,13 @@ def evaluate_eligibility(
 
     if debt_ratio > MAX_DEBT_RATIO:
         reasons.append("The payment ratio is above the project's 40% maximum.")
-        return _result("Refused under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids))
+        return _result("Refused under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids), product=product_name)
     if remaining_income < 0:
         reasons.append("Income does not cover expenses and loan payments.")
-        return _result("Refused under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids))
+        return _result("Refused under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids), product=product_name)
 
     reasons.append("The application meets all project-policy rules.")
-    return _result("Approved under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids))
+    return _result("Approved under project policy", reasons, _calculation_details(estimated_payment, debt_ratio, remaining_income, required_ids), product=product_name)
 
 
 def _parse_application(application: dict) -> tuple[tuple | None, str | None]:
@@ -141,13 +152,13 @@ def _calculation_details(payment: float, debt_ratio: float, remaining_income: fl
     }
 
 
-def _result(status: str, reasons: list[str], details: dict) -> dict:
+def _result(status: str, reasons: list[str], details: dict, product: str = PRODUCT_NAME) -> dict:
     return {
         "decision": "approved" if status.startswith("Approved") else "refused" if status.startswith("Refused") else "manual_review_required",
         "status": status,
         "reasons": reasons,
         "bank": BANK_NAME,
-        "product": PRODUCT_NAME,
+        "product": product,
         "policy_name": POLICY_NAME,
         "policy_version": POLICY_VERSION,
         **details,

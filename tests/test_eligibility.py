@@ -17,11 +17,11 @@ def complete_documents(application=BASE_APPLICATION):
     return {spec["id"]: {"filename": f"{spec['id']}.pdf"} for spec in required_document_specs(application)}
 
 
-def test_prototype_uses_three_simple_document_categories():
+def test_identity_requires_recto_and_verso_plus_financial_documents():
     specs = required_document_specs(BASE_APPLICATION)
     ids = {spec["id"] for spec in specs}
 
-    assert ids == {"identity", "income_proof", "bank_statement"}
+    assert ids == {"identity_recto", "identity_verso", "income_proof", "bank_statement"}
 
 
 def test_missing_documents_require_manual_review():
@@ -43,6 +43,15 @@ def test_complete_file_can_be_approved_under_project_policy():
     assert result["estimated_payment"] > 0
     assert result["debt_ratio"] <= 0.40
     assert result["remaining_income"] >= 0
+
+
+def test_selected_loan_type_is_reflected_in_the_policy_result():
+    result = evaluate_eligibility(
+        {**BASE_APPLICATION, "loan_type": "education"},
+        complete_documents(),
+    )
+
+    assert result["product"] == "Education loan"
 
 
 def test_failed_rule_is_refused_under_project_policy():
