@@ -10,6 +10,8 @@
 
   const FRAME_COUNT = 8;
   const FRAME_INTERVAL_MS = 220;
+  const MAX_FRAME_WIDTH = 640;
+  const MAX_FRAME_HEIGHT = 480;
   let stream = null;
 
   function wait(milliseconds) {
@@ -17,10 +19,15 @@
   }
 
   function drawFrame(canvas, context) {
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    const scale = Math.min(
+      1,
+      MAX_FRAME_WIDTH / video.videoWidth,
+      MAX_FRAME_HEIGHT / video.videoHeight,
+    );
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
     context.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL("image/jpeg", 0.78);
+    return canvas.toDataURL("image/jpeg", 0.65);
   }
 
   startButton.addEventListener("click", async function () {

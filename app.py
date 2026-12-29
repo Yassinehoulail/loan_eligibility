@@ -24,6 +24,7 @@ from flask import (
     session,
     url_for,
 )
+from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from eligibility import (
@@ -52,6 +53,9 @@ TEMP_DOCUMENTS_PATH = BASE_DIR / "data" / "tmp_documents"
 ALLOWED_DOCUMENT_TYPES = {"pdf", "png", "jpg", "jpeg"}
 MAX_DOCUMENT_SIZE = 10 * 1024 * 1024
 MAX_IDENTITY_DOCUMENT_SIZE = 20 * 1024 * 1024
+# Four files can be uploaded together: two identity sides at 20 MB each and
+# two supporting documents at 10 MB each. Leave room for multipart overhead.
+MAX_UPLOAD_REQUEST_SIZE = 64 * 1024 * 1024
 
 
 def create_app(test_config: dict | None = None) -> Flask:
@@ -62,7 +66,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         TEMP_DOCUMENTS_PATH=str(TEMP_DOCUMENTS_PATH),
         MAX_DOCUMENT_SIZE=MAX_DOCUMENT_SIZE,
         MAX_IDENTITY_DOCUMENT_SIZE=MAX_IDENTITY_DOCUMENT_SIZE,
-        MAX_CONTENT_LENGTH=32 * 1024 * 1024,
+        MAX_CONTENT_LENGTH=MAX_UPLOAD_REQUEST_SIZE,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=False,  # Set to True when deployed behind HTTPS.
@@ -82,6 +86,12 @@ def create_app(test_config: dict | None = None) -> Flask:
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         return response
+
+    @app.errorhandler(RequestEntityTooLarge)
+    def handle_request_entity_too_large(_error):
+        flash("The upload is too large. Please keep the total upload below 64 MB.", "error")
+        destination = "identity_verification" if request.path.startswith("/identity-verification") else "documents"
+        return redirect(url_for(destination))
 
     @app.before_request
     def load_logged_in_user() -> None:
